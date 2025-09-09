@@ -1,32 +1,22 @@
 import React, { useRef, useState, useEffect } from "react";
+import { Canvas } from "@react-three/fiber";
+import { OrbitControls, TransformControls } from "@react-three/drei";
 
-// Simple single-file React + Tailwind example app for an event arrangement planner canvas.
-// Features:
-// - Left asset palette (drag SVG assets)
-// - Central SVG canvas (drop to add asset with saved properties)
-// - Select asset, edit properties (x, y, rotation, scale, fill, stroke)
-// - Move selected asset by dragging inside canvas
-// - Save to / Load from JSON (simulates backend; uses localStorage)
-// - Export / Import JSON
-
-
-// ---------- Asset definitions (designer would provide SVGs) ----------
+// ---------------- Asset Definitions ----------------
 const ASSETS = [
   {
     id: "rect",
     name: "Rectangle Seat",
-    svg: (
-      <rect width="80" height="40" rx="6" ry="6" />
-    ),
+    svg: <rect width="80" height="40" rx="6" ry="6" />,
     defaultStyle: { fill: "#e6f7ff", stroke: "#0f172a" },
+    model: null,
   },
   {
     id: "circle",
     name: "Round Seat",
-    svg: (
-      <circle r="22" cx="22" cy="22" />
-    ),
+    svg: <circle r="22" cx="22" cy="22" />,
     defaultStyle: { fill: "#fff7ed", stroke: "#92400e" },
+    model: null,
   },
   {
     id: "screen",
@@ -38,10 +28,11 @@ const ASSETS = [
       </g>
     ),
     defaultStyle: { fill: "#0f172a", stroke: "#0f172a" },
+    model: null,
   },
 ];
 
-// Helper to create an asset object instance (what will be saved in DB)
+// Helper to create asset instance
 function createAssetInstance(assetId, dropX = 100, dropY = 100) {
   const assetMeta = ASSETS.find((a) => a.id === assetId);
   if (!assetMeta) return null;
@@ -50,6 +41,7 @@ function createAssetInstance(assetId, dropX = 100, dropY = 100) {
     assetId: assetMeta.id,
     x: dropX,
     y: dropY,
+    z: 0, // height for 3D
     rotation: 0,
     scale: 1,
     style: { ...assetMeta.defaultStyle },
@@ -57,13 +49,65 @@ function createAssetInstance(assetId, dropX = 100, dropY = 100) {
   };
 }
 
-export default function App() {
-  const [instances, setInstances] = useState([]); // saved assets on canvas
-  const [selectedId, setSelectedId] = useState(null);
-  const [dragging, setDragging] = useState(null); // { id, offsetX, offsetY }
-  const svgRef = useRef(null);
+// ---------------- 3D Item Renderer ----------------
+function ThreeAsset({ inst, isSelected, onSelect, onUpdate }) {
+  const meshRef = useRef();
+  const transformRef = useRef();
 
-  // Load from localStorage on mount (simulating fetching from backend)
+  // Sync changes back into JSON when transform happens
+  useEffect(() => {
+    if (!transformRef.current) return;
+
+    const controls = transformRef.current;
+
+    function handleChange() {
+      if (!meshRef.current) return;
+      const obj = meshRef.current;
+      onUpdate(inst.id, {
+        x: obj.position.x * 50, // convert back to 2D units
+        y: obj.position.z * 50,
+        z: obj.position.y,
+        rotation: (obj.rotation.y * 180) / Math.PI,
+        scale: obj.scale.x,
+      });
+    }
+
+    controls.addEventListener("objectChange", handleChange);
+    return () => controls.removeEventListener("objectChange", handleChange);
+  }, [inst.id, onUpdate]);
+
+  return (
+    <TransformControls
+      ref={transformRef}
+      enabled={isSelected}
+      mode="translate"
+      onMouseDown={(e) => {
+        e.stopPropagation();
+        onSelect(inst.id);
+      }}
+    >
+      <mesh
+        ref={meshRef}
+        position={[inst.x / 50, inst.z, inst.y / 50]} // map 2D → 3D
+        rotation={[0, (inst.rotation * Math.PI) / 180, 0]}
+        scale={[inst.scale, inst.scale, inst.scale]}
+      >
+        <boxGeometry args={[1, 0.5, 1]} />
+        <meshStandardMaterial color={inst.style.fill} />
+      </mesh>
+    </TransformControls>
+  );
+}
+
+// ---------------- Main App ----------------
+export default function App() {
+  const [instances, setInstances] = useState([]);
+  const [selectedId, setSelectedId] = useState(null);
+  const [viewMode, setViewMode] = useState("2d"); // "2d" | "3d"
+  const svgRef = useRef(null);
+  const [dragging, setDragging] = useState(null);
+
+  // Load saved
   useEffect(() => {
     const saved = localStorage.getItem("event_planner_document");
     if (saved) {
@@ -75,16 +119,14 @@ export default function App() {
     }
   }, []);
 
-  // Save to localStorage whenever instances change (simulates auto-save)
+  // Save on change
   useEffect(() => {
     localStorage.setItem("event_planner_document", JSON.stringify(instances));
   }, [instances]);
 
-  // Drag from palette handlers
-  function onDragStart(e, assetId) {
-    e.dataTransfer.setData("text/plain", assetId);
-  }
+  const selected = instances.find((i) => i.id === selectedId) || null;
 
+  // ------- 2D Editor Helpers -------
   function getSvgPoint(evt) {
     const svg = svgRef.current;
     const pt = svg.createSVGPoint();
@@ -102,80 +144,46 @@ export default function App() {
     const instance = createAssetInstance(assetId, pt.x, pt.y);
     if (instance) setInstances((s) => [...s, instance]);
   }
-
   function onDragOver(e) {
     e.preventDefault();
   }
 
-  // Pointer-based move for instances inside canvas
   function onPointerDownInstance(e, inst) {
     e.stopPropagation();
     const pt = getSvgPoint(e);
     setDragging({ id: inst.id, offsetX: pt.x - inst.x, offsetY: pt.y - inst.y });
     setSelectedId(inst.id);
   }
-
   function onPointerMove(e) {
     if (!dragging) return;
     const pt = getSvgPoint(e);
     setInstances((list) =>
-      list.map((it) => (it.id === dragging.id ? { ...it, x: pt.x - dragging.offsetX, y: pt.y - dragging.offsetY } : it))
+      list.map((it) =>
+        it.id === dragging.id
+          ? { ...it, x: pt.x - dragging.offsetX, y: pt.y - dragging.offsetY }
+          : it
+      )
     );
   }
-
   function onPointerUp() {
     setDragging(null);
   }
 
-  // Update a property of selected instance
   function updateSelected(updater) {
-    setInstances((list) => list.map((it) => (it.id === selectedId ? { ...it, ...updater(it) } : it)));
+    setInstances((list) =>
+      list.map((it) => (it.id === selectedId ? { ...it, ...updater(it) } : it))
+    );
   }
 
-  function removeSelected() {
-    setInstances((list) => list.filter((it) => it.id !== selectedId));
-    setSelectedId(null);
+  function onUpdate3D(id, changes) {
+    setInstances((list) =>
+      list.map((it) => (it.id === id ? { ...it, ...changes } : it))
+    );
   }
-
-  function clearCanvas() {
-    if (!confirm("Clear canvas? This will remove all assets.")) return;
-    setInstances([]);
-    setSelectedId(null);
-    localStorage.removeItem("event_planner_document");
-  }
-
-  function exportJson() {
-    const data = JSON.stringify(instances, null, 2);
-    const blob = new Blob([data], { type: "application/json" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = "event_document.json";
-    a.click();
-    URL.revokeObjectURL(url);
-  }
-
-  function importJson(e) {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    const reader = new FileReader();
-    reader.onload = () => {
-      try {
-        const parsed = JSON.parse(reader.result);
-        if (Array.isArray(parsed)) setInstances(parsed);
-        else alert("Invalid document format");
-      } catch (err) {
-        alert("Failed to parse JSON");
-      }
-    };
-    reader.readAsText(file);
-  }
-
-  const selected = instances.find((i) => i.id === selectedId) || null;
 
   return (
     <div className="h-screen flex bg-gray-50">
-      {/* Left palette */}
+      {/* Sidebar */}
       <aside className="w-64 border-r p-4 bg-white">
         <h2 className="font-semibold mb-3">Assets</h2>
         <div className="space-y-3">
@@ -183,7 +191,7 @@ export default function App() {
             <div
               key={a.id}
               draggable
-              onDragStart={(e) => onDragStart(e, a.id)}
+              onDragStart={(e) => e.dataTransfer.setData("text/plain", a.id)}
               className="flex items-center gap-3 p-2 border rounded cursor-grab hover:bg-gray-50"
             >
               <svg width={44} height={44} viewBox="0 0 88 44" className="block">
@@ -195,37 +203,24 @@ export default function App() {
         </div>
 
         <div className="mt-6">
-          <h3 className="font-medium">Document</h3>
-          <div className="flex gap-2 mt-2">
-            <button onClick={exportJson} className="px-3 py-1 bg-green-600 text-white rounded">Export</button>
-            <label className="px-3 py-1 bg-blue-600 text-white rounded cursor-pointer">
-              Import
-              <input type="file" accept="application/json" className="hidden" onChange={importJson} />
-            </label>
-          </div>
-          <div className="mt-3 flex gap-2">
-            <button onClick={clearCanvas} className="px-3 py-1 bg-red-500 text-white rounded">Clear</button>
-          </div>
-        </div>
-
-        <div className="mt-6 text-xs text-gray-600">
-          <div className="font-semibold">Note</div>
-          <div>Drop assets onto the canvas. Click to select an item and edit properties.</div>
+          <button
+            onClick={() => setViewMode((m) => (m === "2d" ? "3d" : "2d"))}
+            className="px-3 py-1 bg-indigo-600 text-white rounded"
+          >
+            Toggle {viewMode === "2d" ? "3D Preview" : "2D Editor"}
+          </button>
         </div>
       </aside>
 
-      {/* Canvas */}
+      {/* Main editor */}
       <main className="flex-1 p-4">
-        <div className="border rounded bg-white h-full flex flex-col overflow-hidden">
-          <div className="flex items-center justify-between p-2 border-b">
-            <div className="flex items-center gap-3">
-              <h3 className="text-lg font-medium">Canvas</h3>
-              <div className="text-sm text-gray-500">Drag assets from the left</div>
-            </div>
-            <div className="text-sm text-gray-600">Selected: {selected?.meta?.name || "—"}</div>
-          </div>
-
-          <div className="flex-1 relative" onPointerMove={onPointerMove} onPointerUp={onPointerUp}>
+        {viewMode === "2d" ? (
+          // ------- 2D SVG Editor -------
+          <div
+            className="border rounded bg-white h-full flex flex-col overflow-hidden"
+            onPointerMove={onPointerMove}
+            onPointerUp={onPointerUp}
+          >
             <svg
               ref={svgRef}
               onDrop={onDrop}
@@ -234,22 +229,9 @@ export default function App() {
               width="100%"
               height="100%"
               viewBox="0 0 1200 700"
-              className="block"
+              className="block flex-1"
             >
-              {/* background grid */}
-              <defs>
-                <pattern id="smallGrid" width="20" height="20" patternUnits="userSpaceOnUse">
-                  <path d="M 20 0 L 0 0 0 20" fill="none" stroke="#e6e6e6" strokeWidth="0.5" />
-                </pattern>
-                <pattern id="grid" width="100" height="100" patternUnits="userSpaceOnUse">
-                  <rect width="100" height="100" fill="url(#smallGrid)" />
-                  <path d="M 100 0 L 0 0 0 100" fill="none" stroke="#d1d5db" strokeWidth="1" />
-                </pattern>
-              </defs>
-
-              <rect width="1200" height="700" fill="url(#grid)" />
-
-              {/* render instances */}
+              <rect width="1200" height="700" fill="#f9fafb" />
               {instances.map((inst) => {
                 const meta = ASSETS.find((a) => a.id === inst.assetId);
                 if (!meta) return null;
@@ -259,132 +241,196 @@ export default function App() {
                   <g
                     key={inst.id}
                     transform={transform}
-                    style={{ cursor: "move" }}
                     onPointerDown={(e) => onPointerDownInstance(e, inst)}
+                    style={{ cursor: "move" }}
                   >
-                    {/* wrapper for style application */}
-                    <g>
-                      {/* apply styles by cloning meta.svg with props - we use dangerouslySetInner so keep svg simple */}
-                      {/* We render the provided svg elements but apply style attributes dynamically. */}
-                      {/** We cannot clone React nodes easily here without mapping; render using SVG elements provided by meta.svg but apply fill/stroke by wrapping in a <g> with currentColor technique. For simplicity we render a foreignObject fallback: we'll render the SVG nodes but pass style via attributes if shapes exist. **/}
-                      {/* lightweight approach: use a small switch on assetId */}
-                      {inst.assetId === "rect" && (
-                        <rect width="80" height="40" rx="6" ry="6" fill={inst.style.fill} stroke={inst.style.stroke} />
-                      )}
-                      {inst.assetId === "circle" && (
-                        <g>
-                          <circle r="22" cx="22" cy="22" fill={inst.style.fill} stroke={inst.style.stroke} />
-                        </g>
-                      )}
-                      {inst.assetId === "screen" && (
-                        <g>
-                          <rect width="200" height="20" rx="4" ry="4" fill={inst.style.fill} stroke={inst.style.stroke} />
-                          <rect y="28" width="200" height="10" rx="2" ry="2" fill={inst.style.fill} stroke={inst.style.stroke} />
-                        </g>
-                      )}
-
-                      {/* selection outline */}
-                      {isSelected && (
+                    {inst.assetId === "rect" && (
+                      <rect
+                        width="80"
+                        height="40"
+                        rx="6"
+                        ry="6"
+                        fill={inst.style.fill}
+                        stroke={inst.style.stroke}
+                      />
+                    )}
+                    {inst.assetId === "circle" && (
+                      <circle
+                        r="22"
+                        cx="22"
+                        cy="22"
+                        fill={inst.style.fill}
+                        stroke={inst.style.stroke}
+                      />
+                    )}
+                    {inst.assetId === "screen" && (
+                      <g>
                         <rect
-                          x={-8}
-                          y={-8}
-                          width={220}
-                          height={64}
-                          rx={6}
-                          fill="none"
-                          stroke="#2563eb"
-                          strokeDasharray="6 4"
+                          width="200"
+                          height="20"
+                          rx="4"
+                          ry="4"
+                          fill={inst.style.fill}
+                          stroke={inst.style.stroke}
                         />
-                      )}
-                    </g>
+                        <rect
+                          y="28"
+                          width="200"
+                          height="10"
+                          rx="2"
+                          ry="2"
+                          fill={inst.style.fill}
+                          stroke={inst.style.stroke}
+                        />
+                      </g>
+                    )}
+                    {isSelected && (
+                      <rect
+                        x={-8}
+                        y={-8}
+                        width={220}
+                        height={64}
+                        rx={6}
+                        fill="none"
+                        stroke="#2563eb"
+                        strokeDasharray="6 4"
+                      />
+                    )}
                   </g>
                 );
               })}
             </svg>
-
-            {/* small footer */}
-            <div className="absolute left-3 bottom-3 text-xs text-gray-500 bg-white/80 p-1 rounded">Canvas: 1200 x 700</div>
           </div>
-        </div>
+        ) : (
+          // ------- 3D Preview -------
+          <div className="h-full border rounded bg-black">
+            <Canvas camera={{ position: [0, 10, 15], fov: 50 }}>
+              <ambientLight intensity={0.5} />
+              <directionalLight position={[5, 10, 5]} />
+              <gridHelper args={[20, 20]} />
+
+              {instances.map((inst) => (
+                <ThreeAsset
+                  key={inst.id}
+                  inst={inst}
+                  isSelected={inst.id === selectedId}
+                  onSelect={setSelectedId}
+                  onUpdate={onUpdate3D}
+                />
+              ))}
+
+              <OrbitControls />
+            </Canvas>
+          </div>
+        )}
       </main>
 
-      {/* Right inspector */}
       <aside className="w-80 border-l p-4 bg-white">
         <h3 className="font-semibold mb-2">Inspector</h3>
         {!selected ? (
-          <div className="text-sm text-gray-500">Select an asset to see/edit properties</div>
+          <div className="text-sm text-gray-500">Select an asset</div>
         ) : (
-          <div className="space-y-3">
-            <div className="text-sm font-medium">{selected.meta.name}</div>
-            <div className="grid grid-cols-2 gap-2">
-              <label className="text-xs">X</label>
+          <div className="space-y-3 text-sm">
+            <div>
+              <label className="block font-medium">Name</label>
+              <div className="p-1 text-gray-700">{selected.meta.name}</div>
+            </div>
+
+            {/* Position */}
+            <div>
+              <label className="block font-medium">Position (x, y, z)</label>
+              <div className="flex gap-2">
+                <input
+                  type="number"
+                  value={Math.round(selected.x)}
+                  onChange={(e) =>
+                    updateSelected(() => ({ x: parseFloat(e.target.value) }))
+                  }
+                  className="border rounded px-2 py-1 w-20"
+                />
+                <input
+                  type="number"
+                  value={Math.round(selected.y)}
+                  onChange={(e) =>
+                    updateSelected(() => ({ y: parseFloat(e.target.value) }))
+                  }
+                  className="border rounded px-2 py-1 w-20"
+                />
+                <input
+                  type="number"
+                  value={Math.round(selected.z)}
+                  onChange={(e) =>
+                    updateSelected(() => ({ z: parseFloat(e.target.value) }))
+                  }
+                  className="border rounded px-2 py-1 w-20"
+                />
+              </div>
+            </div>
+
+            {/* Rotation */}
+            <div>
+              <label className="block font-medium">Rotation (deg)</label>
               <input
                 type="number"
-                value={Math.round(selected.x)}
-                onChange={(e) => updateSelected(() => ({ x: Number(e.target.value) }))}
-                className="border rounded p-1 text-sm"
+                value={Math.round(selected.rotation)}
+                onChange={(e) =>
+                  updateSelected(() => ({ rotation: parseFloat(e.target.value) }))
+                }
+                className="border rounded px-2 py-1 w-full"
               />
-              <label className="text-xs">Y</label>
-              <input
-                type="number"
-                value={Math.round(selected.y)}
-                onChange={(e) => updateSelected(() => ({ y: Number(e.target.value) }))}
-                className="border rounded p-1 text-sm"
-              />
-              <label className="text-xs">Rotation</label>
-              <input
-                type="number"
-                value={selected.rotation}
-                onChange={(e) => updateSelected(() => ({ rotation: Number(e.target.value) }))}
-                className="border rounded p-1 text-sm"
-              />
-              <label className="text-xs">Scale</label>
+            </div>
+
+            {/* Scale */}
+            <div>
+              <label className="block font-medium">Scale</label>
               <input
                 type="number"
                 step="0.1"
                 value={selected.scale}
-                onChange={(e) => updateSelected(() => ({ scale: Number(e.target.value) }))}
-                className="border rounded p-1 text-sm"
+                onChange={(e) =>
+                  updateSelected(() => ({ scale: parseFloat(e.target.value) }))
+                }
+                className="border rounded px-2 py-1 w-full"
               />
             </div>
 
+            {/* Fill color */}
             <div>
-              <div className="text-xs">Fill</div>
+              <label className="block font-medium">Fill Color</label>
               <input
                 type="color"
                 value={selected.style.fill}
-                onChange={(e) => updateSelected((it) => ({ style: { ...it.style, fill: e.target.value } }))}
-                className="w-full h-8 mt-1"
+                onChange={(e) =>
+                  updateSelected(() => ({
+                    style: { ...selected.style, fill: e.target.value },
+                  }))
+                }
+                className="w-16 h-8 border rounded"
               />
             </div>
+
+            {/* Stroke color */}
             <div>
-              <div className="text-xs">Stroke</div>
+              <label className="block font-medium">Stroke Color</label>
               <input
                 type="color"
                 value={selected.style.stroke}
-                onChange={(e) => updateSelected((it) => ({ style: { ...it.style, stroke: e.target.value } }))}
-                className="w-full h-8 mt-1"
+                onChange={(e) =>
+                  updateSelected(() => ({
+                    style: { ...selected.style, stroke: e.target.value },
+                  }))
+                }
+                className="w-16 h-8 border rounded"
               />
             </div>
 
-            <div className="flex gap-2 mt-2">
-              <button onClick={removeSelected} className="flex-1 bg-red-500 text-white px-3 py-1 rounded">Delete</button>
-              <button
-                onClick={() => {
-                  // duplicate
-                  const dup = { ...selected, id: `a_${Date.now()}` };
-                  setInstances((s) => [...s, { ...dup, x: dup.x + 30, y: dup.y + 30 }]);
-                }}
-                className="flex-1 bg-gray-800 text-white px-3 py-1 rounded"
-              >
-                Duplicate
-              </button>
-            </div>
-
-            <div className="pt-3 text-xs text-gray-500">
-              <div className="font-medium">Saved JSON (backend-friendly)</div>
-              <pre className="bg-gray-100 p-2 rounded max-h-40 overflow-auto text-[11px]">{JSON.stringify(selected, null, 2)}</pre>
-            </div>
+            {/* Debug JSON toggle */}
+            <details>
+              <summary className="cursor-pointer text-gray-500 text-xs">Raw JSON</summary>
+              <pre className="text-xs bg-gray-100 p-2 rounded mt-1">
+                {JSON.stringify(selected, null, 2)}
+              </pre>
+            </details>
           </div>
         )}
       </aside>
